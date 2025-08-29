@@ -8,7 +8,10 @@ import json
 import os
 from config import Config
 from utils.validation import validator
+import numpy as np
 
+app = Flask(__name__)
+app.config.from_object(Config)
 def create_app(config_name='default'):
     app = Flask(__name__)
     
