@@ -24,6 +24,15 @@ from itertools import chain
 import re
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
+# 导入配置和工具
+try:
+    from config import Config
+    from utils.validation import validator
+except ImportError:
+    # 兼容性处理
+    Config = None
+    validator = None
+
 jieba.setLogLevel(logging.INFO)
 
 # 定义开始符和结束符
@@ -323,8 +332,8 @@ class Seq2Seq(nn.Module):
 
 class ChatBot:
     def __init__(self, model_path, vocab_path, device='cpu',
-                 temperature=0.8, top_k=5, min_length=5, max_length=50,
-                 ngram_size=3):
+                 temperature=None, top_k=None, min_length=None, max_length=None,
+                 ngram_size=None):
         # 加载词汇表
         with open(vocab_path, 'r', encoding='utf-8') as f:
             self.word2id = json.load(f)
@@ -358,13 +367,21 @@ class ChatBot:
         self.model.to(device)
         logging.info("Model loaded successfully")
 
-        # 设置参数
+        # 设置参数（使用配置文件或默认值）
         self.device = device
-        self.temperature = temperature
-        self.top_k = top_k
-        self.min_length = min_length
-        self.max_length = max_length
-        self.ngram_size = ngram_size
+        if Config:
+            self.temperature = temperature or Config.TEMPERATURE
+            self.top_k = top_k or Config.TOP_K
+            self.min_length = min_length or Config.MIN_LENGTH
+            self.max_length = max_length or Config.MAX_LENGTH
+            self.ngram_size = ngram_size or Config.NGRAM_SIZE
+        else:
+            # 兼容性默认值
+            self.temperature = temperature or 0.8
+            self.top_k = top_k or 5
+            self.min_length = min_length or 5
+            self.max_length = max_length or 50
+            self.ngram_size = ngram_size or 3
 
         # 特殊token
         self.sos_token = self.word2id['< SOS >']
@@ -372,14 +389,17 @@ class ChatBot:
         self.pad_token = self.word2id['<PAD>']
         self.unk_token = self.word2id['<UNK>']
 
-        # 添加默认回复
-        self.default_responses = [
-            "抱歉，我现在无法回答这个问题。",
-            "这个问题有点复杂，让我想想怎么回答。",
-            "我需要更多信息来回答这个问题。",
-            "这个问题超出了我的能力范围。",
-            "让我换个方式回答这个问题。"
-        ]
+        # 设置默认回复
+        if Config:
+            self.default_responses = Config.DEFAULT_RESPONSES
+        else:
+            self.default_responses = [
+                "抱歉，我现在无法回答这个问题。",
+                "这个问题有点复杂，让我想想怎么回答。",
+                "我需要更多信息来回答这个问题。",
+                "这个问题超出了我的能力范围。",
+                "让我换个方式回答这个问题。"
+            ]
 
         logging.info(
             f"ChatBot initialized with temperature={temperature}, top_k={top_k}")
@@ -553,9 +573,14 @@ class ChatBot:
             # 清理重复的标点符号
             response = re.sub(r'[。！？，]{2,}', lambda m: m.group()[0], response)
 
-            # 如果回复质量不高，使用默认回复
-            if len(set(response)) < len(response) * 0.5:  # 如果重复字符过多
-                return random.choice(self.default_responses)
+            # 检查回复质量
+            if validator:
+                if not validator.check_response_quality(response, self.min_length):
+                    return random.choice(self.default_responses)
+            else:
+                # 兼容性检查
+                if len(set(response)) < len(response) * 0.5:
+                    return random.choice(self.default_responses)
 
             logging.info(f"Generated response: {response}")
             return response.strip()
@@ -577,18 +602,22 @@ class ChatModel(nn.Module):
         self.num_layers = num_layers
         
     def forward(self, input_ids, target_ids=None, teacher_forcing_ratio=0.5):
-        # 检查输入是否为空
-        if input_ids is None or input_ids.nelement() == 0:
-            return "抱歉，我没有理解您的问题，请重新输入。"
-            
-        # 检查特殊字符
-        special_chars = r'[<>{}[\]|\\^~`]'
-        if isinstance(input_ids, str) and re.search(special_chars, input_ids):
-            return "抱歉，您的输入包含特殊字符，请重新输入。"
-            
-        # 检查输入长度
-        if isinstance(input_ids, torch.Tensor) and input_ids.size(1) > 50:
-            return "抱歉，您的输入过长，请控制在50个字符以内。"
+        # 使用验证器检查输入
+        if validator:
+            error_msg = validator.validate_model_input(input_ids)
+            if error_msg:
+                return error_msg
+        else:
+            # 兼容性检查
+            if input_ids is None or (hasattr(input_ids, 'nelement') and input_ids.nelement() == 0):
+                return "抱歉，我没有理解您的问题，请重新输入。"
+                
+            special_chars = r'[<>{}[\]|\\^~`]'
+            if isinstance(input_ids, str) and re.search(special_chars, input_ids):
+                return "抱歉，您的输入包含特殊字符，请重新输入。"
+                
+            if isinstance(input_ids, torch.Tensor) and input_ids.size(1) > 50:
+                return "抱歉，您的输入过长，请控制在50个字符以内。"
             
         # 正常处理
         batch_size = input_ids.size(0)

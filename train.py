@@ -17,6 +17,14 @@ from tqdm import tqdm
 import matplotlib.pyplot as plt
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
 from collections import defaultdict
+from config import Config
+from utils.memory_manager import memory_manager
+from utils.training_utils import (
+    EarlyStopping, LearningRateScheduler, OptimizerFactory,
+    GradientClipper, ModelCheckpoint, TrainingMetrics, TrainingLogger,
+    create_data_augmentation
+)
+from utils.evaluation import ModelEvaluator, TrainingVisualizer
 
 # 确保必要的目录存在
 os.makedirs('data', exist_ok=True)
@@ -116,16 +124,20 @@ class Preprocessor:
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(self.word2id, f, ensure_ascii=False, indent=2)
 
-# 数据加载器
-class DataLoader:
-    def __init__(self, conversations, preprocessor, batch_size=32, max_length=50, device='cpu'):
+# 改进的数据加载器
+class EfficientDataLoader:
+    def __init__(self, conversations, preprocessor, batch_size=32, max_length=50, device='cpu', shuffle=True):
         self.conversations = conversations
         self.preprocessor = preprocessor
         self.batch_size = batch_size
         self.max_length = max_length
         self.n_conversations = len(conversations)
-        self.idx = 0
         self.device = device
+        self.shuffle = shuffle
+        self.indices = list(range(self.n_conversations))
+        if self.shuffle:
+            random.shuffle(self.indices)
+        self.idx = 0
     
     def __len__(self):
         """返回批次数"""
@@ -137,38 +149,28 @@ class DataLoader:
     
     def __next__(self):
         if self.idx >= self.n_conversations:
+            if self.shuffle:
+                random.shuffle(self.indices)
+            self.idx = 0
             raise StopIteration
         
         batch_input = []
         batch_target = []
         
-        for _ in range(self.batch_size):
+        # 预分配列表大小以提高效率
+        actual_batch_size = min(self.batch_size, self.n_conversations - self.idx)
+        
+        for _ in range(actual_batch_size):
             if self.idx >= self.n_conversations:
                 break
                 
-            conv = self.conversations[self.idx]
+            conv = self.conversations[self.indices[self.idx]]
             input_text = conv['question']
             target_text = conv['answer']
             
-            # 转换为ID序列
-            input_ids = [self.preprocessor.word2id['< SOS >']]
-            input_ids.extend(self.preprocessor.text_to_ids(input_text))
-            input_ids.append(self.preprocessor.word2id['<EOS>'])
-            
-            target_ids = [self.preprocessor.word2id['< SOS >']]
-            target_ids.extend(self.preprocessor.text_to_ids(target_text))
-            target_ids.append(self.preprocessor.word2id['<EOS>'])
-            
-            # 截断或填充
-            if len(input_ids) > self.max_length:
-                input_ids = input_ids[:self.max_length-1] + [self.preprocessor.word2id['<EOS>']]
-            else:
-                input_ids.extend([self.preprocessor.word2id['<PAD>']] * (self.max_length - len(input_ids)))
-                
-            if len(target_ids) > self.max_length:
-                target_ids = target_ids[:self.max_length-1] + [self.preprocessor.word2id['<EOS>']]
-            else:
-                target_ids.extend([self.preprocessor.word2id['<PAD>']] * (self.max_length - len(target_ids)))
+            # 优化：直接创建固定长度的序列
+            input_ids = self._text_to_sequence(input_text, is_input=True)
+            target_ids = self._text_to_sequence(target_text, is_input=False)
             
             batch_input.append(input_ids)
             batch_target.append(target_ids)
@@ -178,9 +180,34 @@ class DataLoader:
         if not batch_input:
             raise StopIteration
             
-        # 将数据移动到指定设备
-        return (torch.LongTensor(batch_input).to(self.device), 
-                torch.LongTensor(batch_target).to(self.device))
+        # 优化：直接在目标设备上创建张量
+        return (torch.LongTensor(batch_input).to(self.device, non_blocking=True), 
+                torch.LongTensor(batch_target).to(self.device, non_blocking=True))
+    
+    def _text_to_sequence(self, text, is_input=True):
+        """将文本转换为固定长度的序列"""
+        # 创建固定长度序列
+        sequence = [0] * self.max_length  # 用PAD填充
+        
+        # 添加起始符
+        sequence[0] = self.preprocessor.word2id['< SOS >']
+        
+        # 转换文本
+        text_ids = self.preprocessor.text_to_ids(text)
+        
+        # 计算可用长度（预留结束符位置）
+        available_length = self.max_length - 2  # SOS + EOS
+        if len(text_ids) > available_length:
+            text_ids = text_ids[:available_length]
+        
+        # 填入文本ID
+        for i, token_id in enumerate(text_ids, 1):
+            sequence[i] = token_id
+        
+        # 添加结束符
+        sequence[len(text_ids) + 1] = self.preprocessor.word2id['<EOS>']
+        
+        return sequence
 
 def load_json_conversations(file_path):
     """加载JSON格式的对话数据"""
@@ -296,57 +323,75 @@ def save_epoch_metrics(metrics, epoch, total_epochs, phase, device):
             f.write(f"GPU内存使用: {memory_allocated:.2f}GB / {memory_cached:.2f}GB\n")
         f.write("="*80 + "\n\n")
 
-def train(model, train_loader, optimizer, criterion, device, scaler=None):
+def train_epoch(model, train_loader, optimizer, criterion, device, scaler=None, 
+               gradient_clipper=None, epoch=0, training_logger=None):
+    """训练一个epoch"""
     model.train()
     total_loss = 0
     metrics = defaultdict(float)
     num_batches = len(train_loader)
     
+    if training_logger:
+        training_logger.log_epoch_start(epoch, -1)  # total_epochs 将在外部设置
+    
     for batch_idx, (input_seq, target_seq) in enumerate(train_loader):
         optimizer.zero_grad()
         
-        # Use mixed precision training if scaler is provided
+        # 数据增强（训练时）
+        if hasattr(train_loader, 'augment_data') and train_loader.augment_data:
+            # 这里可以添加更复杂的数据增强逻辑
+            pass
+        
+        # 混合精度训练
         if scaler is not None:
             with torch.cuda.amp.autocast():
                 output = model(input_seq, target_seq)
                 loss = criterion(output.view(-1, output.size(-1)), target_seq.view(-1))
             
             scaler.scale(loss).backward()
+            
+            # 梯度裁剪
+            if gradient_clipper:
+                scaler.unscale_(optimizer)
+                grad_norm = gradient_clipper.clip(model)
+            
             scaler.step(optimizer)
             scaler.update()
         else:
             output = model(input_seq, target_seq)
             loss = criterion(output.view(-1, output.size(-1)), target_seq.view(-1))
             loss.backward()
+            
+            # 梯度裁剪
+            if gradient_clipper:
+                grad_norm = gradient_clipper.clip(model)
+            
             optimizer.step()
         
         total_loss += loss.item()
         
-        # Calculate metrics
+        # 计算批次指标
         with torch.no_grad():
             predictions = output.argmax(dim=-1)
             batch_metrics = calculate_metrics(predictions, target_seq)
             for metric, value in batch_metrics.items():
                 metrics[metric] += value
         
-        # Log progress every 10 batches
-        if (batch_idx + 1) % 10 == 0:
-            avg_loss = total_loss / (batch_idx + 1)
-            logging.info(f'Train Batch [{batch_idx+1}/{num_batches}] Loss: {avg_loss:.4f}')
-            
-            # Log GPU memory if using CUDA
-            if device == 'cuda':
-                allocated = torch.cuda.memory_allocated() / 1024**2
-                cached = torch.cuda.memory_reserved() / 1024**2
-                logging.info(f'GPU Memory: {allocated:.0f}MB allocated, {cached:.0f}MB cached')
+        # 记录批次进度
+        if training_logger and (batch_idx + 1) % training_logger.log_interval == 0:
+            current_metrics = {'loss': total_loss / (batch_idx + 1)}
+            training_logger.log_batch_metrics(epoch, batch_idx, num_batches, current_metrics, 'train')
     
-    # Calculate average metrics
+    # 计算平均指标
     avg_loss = total_loss / num_batches
     avg_metrics = {metric: value / num_batches for metric, value in metrics.items()}
+    avg_metrics['loss'] = avg_loss
     
-    return avg_loss, avg_metrics
+    return avg_metrics
 
-def validate(model, val_loader, criterion, device, scaler=None):
+def validate_epoch(model, val_loader, criterion, device, scaler=None, 
+                  epoch=0, training_logger=None):
+    """验证一个epoch"""
     model.eval()
     total_loss = 0
     metrics = defaultdict(float)
@@ -354,7 +399,7 @@ def validate(model, val_loader, criterion, device, scaler=None):
     
     with torch.no_grad():
         for batch_idx, (input_seq, target_seq) in enumerate(val_loader):
-            # Use mixed precision if scaler is provided
+            # 混合精度推理
             if scaler is not None:
                 with torch.cuda.amp.autocast():
                     output = model(input_seq, target_seq)
@@ -365,28 +410,23 @@ def validate(model, val_loader, criterion, device, scaler=None):
             
             total_loss += loss.item()
             
-            # Calculate metrics
+            # 计算指标
             predictions = output.argmax(dim=-1)
             batch_metrics = calculate_metrics(predictions, target_seq)
             for metric, value in batch_metrics.items():
                 metrics[metric] += value
             
-            # Log progress every 10 batches
-            if (batch_idx + 1) % 10 == 0:
-                avg_loss = total_loss / (batch_idx + 1)
-                logging.info(f'Val Batch [{batch_idx+1}/{num_batches}] Loss: {avg_loss:.4f}')
-                
-                # Log GPU memory if using CUDA
-                if device == 'cuda':
-                    allocated = torch.cuda.memory_allocated() / 1024**2
-                    cached = torch.cuda.memory_reserved() / 1024**2
-                    logging.info(f'GPU Memory: {allocated:.0f}MB allocated, {cached:.0f}MB cached')
+            # 记录批次进度
+            if training_logger and (batch_idx + 1) % training_logger.log_interval == 0:
+                current_metrics = {'loss': total_loss / (batch_idx + 1)}
+                training_logger.log_batch_metrics(epoch, batch_idx, num_batches, current_metrics, 'val')
     
-    # Calculate average metrics
+    # 计算平均指标
     avg_loss = total_loss / num_batches
     avg_metrics = {metric: value / num_batches for metric, value in metrics.items()}
+    avg_metrics['loss'] = avg_loss
     
-    return avg_loss, avg_metrics
+    return avg_metrics
 
 def plot_training_metrics(metrics_history, save_path):
     """绘制训练指标图表"""
@@ -435,23 +475,15 @@ def plot_training_metrics(metrics_history, save_path):
     plt.close()
 
 def train_model(train_data, val_data, model_path, vocab_path, device='cpu', 
-             batch_size=32, epochs=10, learning_rate=0.001, scaler=None):
+             batch_size=32, epochs=10, learning_rate=0.001, scaler=None,
+             optimizer_type='adamw', scheduler_type='cosine', use_early_stopping=True):
     """
     Train the model using the provided data
     """
-    # Set up GPU if available
+    # 设置设备和内存优化
     if device == 'cuda' and torch.cuda.is_available():
-        # Enable cuDNN auto-tuner
-        torch.backends.cudnn.benchmark = True
-        torch.backends.cudnn.enabled = True
-        
-        # Configure memory fraction to avoid OOM
-        torch.cuda.set_per_process_memory_fraction(0.8)
-        
-        # Log GPU info
-        gpu_name = torch.cuda.get_device_name()
-        total_memory = torch.cuda.get_device_properties(0).total_memory / 1024**2
-        logging.info(f'Using GPU: {gpu_name} with {total_memory:.0f}MB total memory')
+        memory_manager.optimize_for_training()
+        memory_manager.log_memory_usage()
     else:
         device = 'cpu'
         logging.info('Using CPU for training')
@@ -461,89 +493,145 @@ def train_model(train_data, val_data, model_path, vocab_path, device='cpu',
     preprocessor.build_vocab(train_data)
     preprocessor.save_vocab(vocab_path)
     
-    # 创建数据加载器
-    train_loader = DataLoader(
+    # 创建高效数据加载器
+    train_loader = EfficientDataLoader(
         conversations=train_data,
         preprocessor=preprocessor,
         batch_size=batch_size,
         max_length=50,
-        device=device
+        device=device,
+        shuffle=True
     )
     
-    val_loader = DataLoader(
+    val_loader = EfficientDataLoader(
         conversations=val_data,
         preprocessor=preprocessor,
         batch_size=batch_size,
         max_length=50,
-        device=device
+        device=device,
+        shuffle=False
     )
     
     vocab_size = len(preprocessor.word2id)
     logging.info(f'Vocabulary size: {vocab_size}')
 
-    # Initialize model, loss function and optimizer
+    # 初始化模型、损失函数和优化器
     model = Seq2Seq(
         dataClass=preprocessor,
-        featureSize=256,
-        hiddenSize=256,
-        numLayers=3,
-        dropout=0.1,
-        modelType='lstm'
+        featureSize=Config.FEATURE_SIZE,
+        hiddenSize=Config.HIDDEN_SIZE,
+        numLayers=Config.NUM_LAYERS,
+        dropout=Config.DROPOUT,
+        modelType='cnn'
     ).to(device)
-    criterion = nn.CrossEntropyLoss(ignore_index=0)
-    optimizer = optim.Adam(model.parameters(), lr=learning_rate)
     
-    # Training loop
+    # 损失函数（带标签平滑）
+    criterion = nn.CrossEntropyLoss(ignore_index=0, label_smoothing=0.1)
+    
+    # 优化器
+    optimizer = OptimizerFactory.get_optimizer(
+        model.parameters(), 
+        optimizer_type=optimizer_type,
+        lr=learning_rate,
+        weight_decay=0.01
+    )
+    
+    # 学习率调度器
+    total_steps = epochs * len(train_loader)
+    scheduler = LearningRateScheduler.get_scheduler(
+        optimizer, 
+        scheduler_type=scheduler_type,
+        T_max=epochs,
+        total_steps=total_steps,
+        warmup_steps=int(total_steps * 0.1)
+    )
+    
+    # 训练工具
+    early_stopping = EarlyStopping(patience=10, min_delta=0.001) if use_early_stopping else None
+    gradient_clipper = GradientClipper(clip_type='norm', clip_value=1.0)
+    checkpoint_manager = ModelCheckpoint(checkpoint_dir='checkpoints')
+    training_metrics = TrainingMetrics()
+    training_logger = TrainingLogger(log_dir='logs')
+    
+    # 尝试加载检查点
+    start_epoch, loaded_metrics = checkpoint_manager.load_checkpoint(model, optimizer, scheduler)
+    if loaded_metrics:
+        training_metrics.history.update(loaded_metrics)
+        logging.info(f"从epoch {start_epoch}继续训练")
+    
+    # 训练循环
     best_val_loss = float('inf')
-    history = defaultdict(list)
+    training_start_time = time.time()
     
     try:
-        for epoch in range(epochs):
+        for epoch in range(start_epoch, epochs):
+            epoch_start_time = time.time()
             logging.info(f'\nEpoch {epoch+1}/{epochs}')
             
-            # Training phase
-            train_loss, train_metrics = train(
-                model, train_loader, optimizer, criterion, device, scaler
+            # 训练阶段
+            train_metrics = train_epoch(
+                model, train_loader, optimizer, criterion, device, scaler,
+                gradient_clipper, epoch, training_logger
             )
-            history['train_loss'].append(train_loss)
-            for metric, value in train_metrics.items():
-                history[f'train_{metric}'].append(value)
+            training_metrics.update('train', train_metrics)
             
-            # Validation phase
-            val_loss, val_metrics = validate(
-                model, val_loader, criterion, device, scaler
+            # 验证阶段
+            val_metrics = validate_epoch(
+                model, val_loader, criterion, device, scaler, epoch, training_logger
             )
-            history['val_loss'].append(val_loss)
-            for metric, value in val_metrics.items():
-                history[f'val_{metric}'].append(value)
+            training_metrics.update('val', val_metrics)
             
-            # Log epoch metrics
-            logging.info(f'Train Loss: {train_loss:.4f}, Val Loss: {val_loss:.4f}')
-            for metric in train_metrics:
-                logging.info(f'{metric}: Train={train_metrics[metric]:.4f}, Val={val_metrics[metric]:.4f}')
+            # 更新学习率
+            if scheduler:
+                if scheduler_type == 'reduce_on_plateau':
+                    scheduler.step(val_metrics['loss'])
+                else:
+                    scheduler.step()
             
-            # Save best model
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
-                torch.save({
-                    'model_state_dict': model.state_dict(),
-                    'optimizer_state_dict': optimizer.state_dict(),
-                    'val_loss': val_loss,
-                    'epoch': epoch
-                }, model_path)
-                logging.info(f'Model saved to {model_path}')
+            current_lr = optimizer.param_groups[0]['lr']
             
-            # Clear GPU cache if using CUDA
+            # 记录epoch指标
+            training_logger.log_epoch_metrics(epoch, train_metrics, val_metrics, current_lr)
+            
+            # 保存检查点
+            is_best = checkpoint_manager.should_save(val_metrics['loss'])
+            checkpoint_manager.save_checkpoint(
+                model, optimizer, scheduler, epoch, dict(training_metrics.history), is_best
+            )
+            
+            # 早停检查
+            if early_stopping and early_stopping(val_metrics['loss'], model):
+                logging.info(f"早停触发，在epoch {epoch+1}停止训练")
+                break
+            
+            # 内存管理
             if device == 'cuda':
-                torch.cuda.empty_cache()
+                memory_manager.clear_gpu_cache()
+                if not memory_manager.check_memory_usage():
+                    logging.warning("内存使用率过高，建议减少batch_size")
+            
+            epoch_time = time.time() - epoch_start_time
+            logging.info(f"Epoch {epoch+1} 用时: {epoch_time:.2f}秒")
     
     except KeyboardInterrupt:
         logging.info('Training interrupted by user')
+        
+    # 训练完成
+    total_training_time = time.time() - training_start_time
+    best_metrics = {'val_loss': checkpoint_manager.best_value}
+    training_logger.log_training_complete(total_training_time, best_metrics)
     
-    # Plot and save training metrics
-    plot_training_metrics(history, os.path.join(os.path.dirname(model_path), 'training_metrics.png'))
+    # 保存训练指标
+    metrics_file = os.path.join('checkpoints', 'training_metrics.json')
+    training_metrics.save_to_file(metrics_file)
     
-    return model, history
+    # 绘制并保存训练指标
+    plot_training_metrics(dict(training_metrics.history), os.path.join(os.path.dirname(model_path), 'training_metrics.png'))
+    
+    # 生成高级可视化图表
+    TrainingVisualizer.plot_advanced_metrics(dict(training_metrics.history), os.path.join(os.path.dirname(model_path), 'advanced_training_metrics.png'))
+    
+    return model, dict(training_metrics.history)
 
 def main():
     # 设置参数
@@ -551,28 +639,25 @@ def main():
     logging.info(f"使用设备: {device}")
     
     if torch.cuda.is_available():
-        # 显示GPU信息
-        logging.info(f"GPU设备: {torch.cuda.get_device_name(0)}")
-        logging.info(f"GPU内存总量: {torch.cuda.get_device_properties(0).total_memory / 1024**3:.2f} GB")
-        # 设置GPU内存分配策略
-        torch.cuda.set_per_process_memory_fraction(0.8)  # 使用80%的GPU内存
-        torch.backends.cudnn.benchmark = True  # 启用cuDNN自动调优
-        torch.backends.cudnn.enabled = True    # 启用cuDNN
-        # 设置默认设备
-        torch.cuda.set_device(0)
+        # 使用内存管理器初始化
+        memory_manager.optimize_for_training()
+        memory_manager.log_memory_usage()
+        
         # 启用自动混合精度训练
         scaler = torch.cuda.amp.GradScaler()
+        logging.info("启用自动混合精度训练")
     else:
         scaler = None
     
-    batch_size = 64
-    epochs = 30
-    learning_rate = 0.001
-    feature_size = 256
-    hidden_size = 256
-    num_layers = 3
-    dropout = 0.1
-    max_length = 50
+    # 使用配置文件参数
+    batch_size = Config.BATCH_SIZE
+    epochs = Config.EPOCHS
+    learning_rate = Config.LEARNING_RATE
+    feature_size = Config.FEATURE_SIZE
+    hidden_size = Config.HIDDEN_SIZE
+    num_layers = Config.NUM_LAYERS
+    dropout = Config.DROPOUT
+    max_length = Config.MAX_LENGTH
     
     # 记录训练参数
     logging.info("训练参数配置:")
@@ -591,14 +676,14 @@ def main():
     
     # 加载数据
     logging.info("开始加载训练数据...")
-    train_data = load_json_conversations('data/LCCC-base_train.json')
+    train_data = load_json_conversations(Config.TRAIN_DATA_PATH or 'data/LCCC-base_train.json')
     if not train_data:
         logging.error("无法加载训练数据，程序退出")
         return
     logging.info(f"成功加载训练数据，共 {len(train_data)} 条对话")
     
     logging.info("开始加载验证数据...")
-    val_data = load_json_conversations('data/LCCC-base_test.json')
+    val_data = load_json_conversations(Config.TEST_DATA_PATH or 'data/LCCC-base_test.json')
     if not val_data:
         logging.error("无法加载验证数据，程序退出")
         return
@@ -606,7 +691,7 @@ def main():
     
     # 训练模型
     logging.info("开始训练模型...")
-    train_model(
+    model, history = train_model(
         train_data=train_data,
         val_data=val_data,
         model_path='checkpoints/best_model.pth',
@@ -615,11 +700,47 @@ def main():
         epochs=epochs,
         learning_rate=learning_rate,
         device=device,
-        scaler=scaler
+        scaler=scaler,
+        optimizer_type='adamw',
+        scheduler_type='cosine',
+        use_early_stopping=True
     )
     logging.info("模型训练完成！")
+    
+    # 训练完成后的评估
+    if model and history:
+        logging.info("开始最终模型评估...")
+        
+        # 重新创建验证加载器用于评估
+        val_loader_eval = EfficientDataLoader(
+            conversations=val_data,
+            preprocessor=preprocessor,
+            batch_size=batch_size,
+            max_length=50,
+            device=device,
+            shuffle=False
+        )
+        
+        # 验证集性能评估
+        final_val_metrics = validate_epoch(model, val_loader_eval, criterion, device, scaler)
+        logging.info(f"最终验证指标: {final_val_metrics}")
+        
+        # 模型质量评估
+        try:
+            evaluator = ModelEvaluator(model, device, Config.VOCAB_PATH)
+            evaluation_report = evaluator.generate_evaluation_report(val_data, 'evaluation_results')
+            logging.info(f"模型质量评估完成: {evaluation_report.get('quality_metrics', {})}")
+        except Exception as e:
+            logging.warning(f"模型质量评估失败: {e}")
 
 if __name__ == "__main__":
     main()
 
-print(torch.cuda.get_device_name(0))  # 如果成功，会显示GPU型号 
+# 安全地显示GPU信息
+if torch.cuda.is_available():
+    try:
+        print(f"GPU设备: {torch.cuda.get_device_name(0)}")
+    except Exception as e:
+        print(f"无法获取GPU信息: {e}")
+else:
+    print("未检测到CUDA设备，使用CPU模式") 

@@ -3,13 +3,23 @@ import torch
 from model.model import ChatBot
 import logging
 from datetime import datetime
-import re
 import time
 import json
 import os
+from config import Config
+from utils.validation import validator
 
-app = Flask(__name__)
-app.secret_key = os.urandom(24)  # 用于session加密
+def create_app(config_name='default'):
+    app = Flask(__name__)
+    
+    # 加载配置
+    from config import config
+    app.config.from_object(config[config_name])
+    app.secret_key = Config.SECRET_KEY
+    
+    return app
+
+app = create_app()
 
 # 配置日志
 logging.basicConfig(
@@ -63,33 +73,8 @@ except Exception as e:
     logging.error(f"聊天机器人初始化失败: {str(e)}")
     raise
 
-# 输入验证配置
-MAX_INPUT_LENGTH = 100  # 最大输入长度
-MAX_PROCESSING_TIME = 10  # 最大处理时间（秒）
-INVALID_CHARS_PATTERN = r'[<>{}[\]|\\^~`]'  # 无效字符模式
-SUSPICIOUS_PATTERNS = [
-    r'(?i)(select|insert|update|delete|drop|alter|exec|union|where|from)',
-    r'(?i)(script|javascript|eval|alert|prompt|confirm)',
-    r'(?i)(http|ftp|www)',
-    r'(?i)(admin|root|password|login)',
-]
-
-def validate_input(text):
-    """验证输入文本"""
-    if not text or not text.strip():
-        return False, "输入不能为空"
-    
-    if len(text) > MAX_INPUT_LENGTH:
-        return False, f"输入长度不能超过{MAX_INPUT_LENGTH}个字符"
-    
-    if re.search(INVALID_CHARS_PATTERN, text):
-        return False, "输入包含无效字符"
-    
-    for pattern in SUSPICIOUS_PATTERNS:
-        if re.search(pattern, text):
-            return False, "输入包含可疑内容"
-    
-    return True, ""
+# 使用配置和验证工具
+MAX_PROCESSING_TIME = Config.MAX_PROCESSING_TIME
 
 def find_response_in_train_data(query: str) -> str:
     """从训练数据中查找匹配的回答"""
@@ -136,7 +121,7 @@ def chat():
         user_message = data.get('message', '')
         
         # 输入验证
-        is_valid, error_message = validate_input(user_message)
+        is_valid, error_message = validator.validate_input(user_message)
         if not is_valid:
             return jsonify({
                 'code': 400,
@@ -173,7 +158,7 @@ def chat():
             }), 408
         
         # 检查响应质量
-        if not response or len(response.strip()) < 5:
+        if not validator.check_response_quality(response):
             logging.warning("生成的回复质量不佳")
             return jsonify({
                 'code': 500,
@@ -253,8 +238,8 @@ def health_check():
                 'status': 'healthy',
                 'device': str(device),
                 'model_loaded': True,
-                'max_input_length': MAX_INPUT_LENGTH,
-                'max_processing_time': MAX_PROCESSING_TIME
+                'max_input_length': Config.MAX_INPUT_LENGTH,
+                'max_processing_time': Config.MAX_PROCESSING_TIME
             }
         })
     except Exception as e:
@@ -281,4 +266,4 @@ def method_not_allowed(error):
     }), 405
 
 if __name__ == '__main__':
-    app.run(debug=True, host='0.0.0.0', port=5000) 
+    app.run(debug=Config.DEBUG, host=Config.HOST, port=Config.PORT) 
